@@ -205,6 +205,89 @@ small as the service needs, bind the role to the VM's internal IP with
 `token_bound_cidrs`, and block other containers from `169.254.169.254` if
 the VM runs services that should not read these secrets.
 
+## Servers outside Google Cloud (AppRole)
+
+A server in a Vietnamese data center has no identity of its own. It reaches
+OpenBao over Tailscale and logs in with AppRole: a role ID (not a secret) and
+a secret ID, the one secret put on the machine. Give the role a narrow policy.
+
+| Variable | Meaning |
+|----------|---------|
+| `BAO_ROLE_ID` | role ID; setting it turns AppRole on |
+| `BAO_SECRET_ID_FILE` | file with the secret ID (mode 600); preferred |
+| `BAO_SECRET_ID` | the secret ID, when there is no file |
+| `BAO_APPROLE_MOUNT` | mount path, default `approle` |
+
+`sh openbao/add-approle.sh call vinahost` creates the role `call` (policy
+`workload`, secret ID valid 90 days) and writes the secret ID to a file to
+copy to the server.
+
+## Service-to-service calls
+
+OpenBao is the only issuer services trust. A caller gets a short-lived JWT
+(30 minutes) for the service it calls, signed by OpenBao; the receiver checks
+it against OpenBao's public keys and its access list. No secret is shared
+between services.
+
+```
+caller ──login (Kubernetes: role "workload"; outside GCP: AppRole)──► OpenBao
+caller ──identity/oidc/token/<receiver>──► OpenBao: JWT, aud = receiver, 30 min
+caller ──Authorization: Bearer <JWT>──► receiver
+receiver: signature (OpenBao keys, cached), iss = bao.DefaultIssuer,
+          aud = itself, expiry, then secret/acl/<receiver>
+```
+
+- **Identity** is the ServiceAccount name (namespace `default` only), or the
+  AppRole name for a server outside Google Cloud. Each service needs its own
+  ServiceAccount: with `default`, every pod would be the same service.
+- **Audience** is the receiver, so a token sent to `user` cannot be replayed
+  to `billing`.
+- **Access list** `secret/acl/<receiver>`: `callers=api,call`, or `*` for
+  every service. Missing means nobody. Receivers read it again every minute.
+- The library logs in as `workload` for this, whatever role the service uses
+  for its secrets. The login token lives 1 hour.
+
+HTTP caller:
+
+```go
+ts := bao.NewTokenSource("user") // the service called
+client := &http.Client{Transport: ts.Transport(nil)}
+```
+
+HTTP receiver (the service `user`):
+
+```go
+v, err := bao.NewVerifier(ctx, "user")
+claims, err := v.Authorize(ctx, token) // claims.Service: the caller
+// errors.Is(err, bao.ErrNotAllowed): valid token, not on the access list
+```
+
+gRPC, with `github.com/subiz/bao/baogrpc`:
+
+```go
+// caller
+conn, err := grpc.NewClient("user:8080", grpc.WithTransportCredentials(creds),
+	grpc.WithPerRPCCredentials(baogrpc.PerRPC(bao.NewTokenSource("user"))))
+
+// receiver
+v, err := bao.NewVerifier(ctx, "user")
+srv := grpc.NewServer(
+	grpc.ChainUnaryInterceptor(baogrpc.UnaryServerInterceptor(v, baogrpc.AuditOnly)),
+	grpc.ChainStreamInterceptor(baogrpc.StreamServerInterceptor(v, baogrpc.AuditOnly)))
+caller := baogrpc.Caller(ctx) // in a handler
+```
+
+Start with `baogrpc.AuditOnly`: nothing is refused, and each call that would
+be refused is logged (at most once a minute per method, caller and reason).
+Switch to `baogrpc.Enforce` when the log is quiet. TLS (OpenBao PKI) comes
+later; until then tokens travel unencrypted inside the VPC.
+
+OpenBao setup, once: `sh openbao/setup-workload.sh` (AppRole mount, issuer,
+signing key, templated policy `workload`, Kubernetes role `workload`). Then
+for each service that receives calls: `sh openbao/add-service.sh user api,call`.
+A service that only calls others needs nothing in OpenBao, only its own
+ServiceAccount.
+
 ## Updating the CA
 
 `ca.crt` is the public certificate of the CA that signs OpenBao's server

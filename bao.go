@@ -39,6 +39,17 @@
 //	BAO_GCE_MOUNT        mount path of the GCE auth method. Default "gce".
 //	BAO_GCE_AUDIENCE     audience of the identity token. Default "openbao".
 //
+// A server outside Google Cloud (for example in a Vietnamese data center,
+// reaching OpenBao over Tailscale) has no identity of its own, so it logs in
+// with AppRole. The secret ID is the one secret put on the machine: give it
+// a narrow policy. It is used when there is no ServiceAccount token and
+// BAO_ROLE_ID is set:
+//
+//	BAO_ROLE_ID          role ID of the AppRole (not a secret).
+//	BAO_SECRET_ID_FILE   file that holds the secret ID; preferred.
+//	BAO_SECRET_ID        the secret ID, when there is no file.
+//	BAO_APPROLE_MOUNT    mount path of the AppRole auth method. Default "approle".
+//
 // Local runs: with BAO_TOKEN set (bao login, then
 // export BAO_TOKEN=$(bao print token)), LoadEnv reads the secrets with the
 // developer's own token, so their OpenBao policy decides what they get.
@@ -118,9 +129,17 @@ func newClient() (*api.Client, error) {
 // Login returns an OpenBao client that is logged in, and who it is logged
 // in as. With BAO_TOKEN set (a developer's own token, for local runs) it
 // uses that token. With a Kubernetes ServiceAccount token it logs in as the
-// pod. Otherwise, when BAO_ROLE is set, it logs in as the Google Cloud VM it
-// runs on (see gceLogin). The client can be used for further calls.
+// pod. Otherwise it logs in with AppRole when BAO_ROLE_ID is set (see
+// appRoleLogin), or as the Google Cloud VM it runs on when BAO_ROLE is set
+// (see gceLogin). The client can be used for further calls.
 func Login(ctx context.Context) (*api.Client, string, error) {
+	return loginAs(ctx, "")
+}
+
+// loginAs is Login with the Kubernetes role given: when k8sRole is not
+// empty, a pod logs in as that role instead of BAO_ROLE or its
+// ServiceAccount name. Service-to-service identity uses WorkloadRole.
+func loginAs(ctx context.Context, k8sRole string) (*api.Client, string, error) {
 	client, err := newClient()
 	if err != nil {
 		return nil, "", err
@@ -131,12 +150,18 @@ func Login(ctx context.Context) (*api.Client, string, error) {
 
 	jwt, err := os.ReadFile(tokenPath())
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && appRoleID() != "" {
+			return appRoleLogin(ctx, client)
+		}
 		if errors.Is(err, fs.ErrNotExist) && gceRole() != "" {
 			return gceLogin(ctx, client)
 		}
 		return nil, "", fmt.Errorf("bao: read ServiceAccount token: %w", err)
 	}
-	role := os.Getenv("BAO_ROLE")
+	role := k8sRole
+	if role == "" {
+		role = os.Getenv("BAO_ROLE")
+	}
 	if role == "" {
 		if role, err = serviceAccountName(string(jwt)); err != nil {
 			return nil, "", fmt.Errorf("bao: BAO_ROLE is empty and %w", err)
@@ -200,6 +225,64 @@ func gceLogin(ctx context.Context, client *api.Client) (*api.Client, string, err
 		return nil, "", errors.New("bao: login returned no token")
 	}
 	return client, "role " + role + " (GCE)", nil
+}
+
+// appRoleID is the AppRole role ID to log in with, empty if BAO_ROLE_ID is
+// not set.
+func appRoleID() string { return strings.TrimSpace(os.Getenv("BAO_ROLE_ID")) }
+
+// appRoleSecretID reads the secret ID from BAO_SECRET_ID_FILE, or else from
+// BAO_SECRET_ID. It never appears in an error.
+func appRoleSecretID() (string, error) {
+	if path := os.Getenv("BAO_SECRET_ID_FILE"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("bao: read BAO_SECRET_ID_FILE: %w", err)
+		}
+		if id := strings.TrimSpace(string(b)); id != "" {
+			return id, nil
+		}
+		return "", errors.New("bao: BAO_SECRET_ID_FILE is empty")
+	}
+	if id := strings.TrimSpace(os.Getenv("BAO_SECRET_ID")); id != "" {
+		return id, nil
+	}
+	return "", errors.New("bao: BAO_ROLE_ID is set but neither BAO_SECRET_ID_FILE nor BAO_SECRET_ID is")
+}
+
+// appRoleAuth logs in with a role ID and a secret ID. It implements
+// api.AuthMethod.
+type appRoleAuth struct {
+	mount, roleID, secretID string
+}
+
+func (a appRoleAuth) Login(ctx context.Context, client *api.Client) (*api.Secret, error) {
+	return client.Logical().WriteWithContext(ctx, "auth/"+a.mount+"/login", map[string]any{
+		"role_id":   a.roleID,
+		"secret_id": a.secretID,
+	})
+}
+
+// appRoleLogin logs in with AppRole, for a server outside Google Cloud.
+func appRoleLogin(ctx context.Context, client *api.Client) (*api.Client, string, error) {
+	secretID, err := appRoleSecretID()
+	if err != nil {
+		return nil, "", err
+	}
+	mount := strings.Trim(os.Getenv("BAO_APPROLE_MOUNT"), "/")
+	if mount == "" {
+		mount = "approle"
+	}
+	roleID := appRoleID()
+	secret, err := client.Auth().Login(ctx, appRoleAuth{mount: mount, roleID: roleID, secretID: secretID})
+	if err != nil {
+		// the role ID is not a secret; the secret ID is never in the error
+		return nil, "", fmt.Errorf("bao: AppRole login with role ID %q: %w", roleID, err)
+	}
+	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
+		return nil, "", errors.New("bao: login returned no token")
+	}
+	return client, "AppRole " + roleID, nil
 }
 
 // gceIdentityToken asks the metadata server of the VM for an identity token
@@ -337,7 +420,7 @@ func enabled() bool {
 	if _, err := os.Stat(tokenPath()); err == nil {
 		return true
 	}
-	return gceRole() != ""
+	return appRoleID() != "" || gceRole() != ""
 }
 
 func tokenPath() string {

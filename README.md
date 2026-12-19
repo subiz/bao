@@ -12,6 +12,66 @@ Built on the official client, `github.com/openbao/openbao/api/v2`.
 
 ## Use
 
+Describe the config as a struct. Fields tagged `secret` come from OpenBao,
+the others from the environment (`deploy.prod.yaml`, a local `.env`):
+
+```go
+import "github.com/subiz/bao"
+
+type Config struct {
+	EmailDomain  string `required:"true"`
+	SesKeyID     string `required:"true" secret:"secret/shared/ses#SES_KEY_ID"`
+	SesAccessKey string `required:"true" secret:"secret/shared/ses#SES_ACCESS_KEY"`
+	Retries      int    `default:"3"`
+}
+
+func main() {
+	var cf Config
+	bao.MustProcess(&cf) // panics: do not start without config
+}
+```
+
+`bao.ProcessEnv(&cf)` is the same and returns the error instead.
+
+A field reads the environment variable named after it in upper case
+(`EmailDomain` reads `EMAILDOMAIN`). A `secret` field has such a variable
+too (here `SESKEYID`): in Kubernetes it is filled from OpenBao, in a local
+run from your environment. Errors never contain a secret value.
+
+| Tag | Meaning |
+|-----|---------|
+| `envconfig:"NAME"` | read the variable `NAME` |
+| `split_words:"true"` | `EmailDomain` reads `EMAIL_DOMAIN` |
+| `required:"true"` | fail when the variable is not set |
+| `default:"value"` | the value when the variable is not set |
+| `ignored:"true"` | leave the field alone |
+| `secret:"mount/path#key"` | load the variable from OpenBao first |
+
+A field is a string, a bool, a number, a `time.Duration` (`5s`), an
+`encoding.TextUnmarshaler`, a slice (`a,b` or the JSON list `["a","b"]`),
+a map (`k1:v1,k2:v2` or the JSON object `{"k1":"v1"}`), or a pointer to one
+of these. A list or an object stored in OpenBao fills a slice or a map
+field. The field of a nested struct has the outer field's name in front
+(`DB.Host` reads `DB_HOST`).
+
+Rules for a `secret` field:
+
+- OpenBao must have a value only if the field is `required` and has no
+  `default`. Otherwise a secret or key that does not exist is logged and
+  the field gets its environment variable, its `default`, or stays empty.
+- The tag goes on the field that gets the value. On a field that is itself
+  a struct it is an error; tag the fields inside it.
+- Two fields that share an environment variable must share the reference.
+
+The tags are those of [envconfig](https://github.com/kelseyhightower/envconfig),
+which this code started from (MIT, see `LICENSE.envconfig`), so a service
+that uses envconfig replaces `envconfig.MustProcess("", &cf)` with
+`bao.MustProcess(&cf)` and adds `secret` tags. There is no prefix, `Usage`
+or `CheckDisallowed`.
+
+### Without a struct
+
+
 ```go
 import "github.com/subiz/bao"
 

@@ -5,14 +5,18 @@
 // rest of the program (envconfig, os.Getenv, ...) works unchanged. Secrets
 // are kept in memory only.
 //
-// Typical use, first thing in main:
+// Typical use, first thing in main, with a config struct (see ProcessEnv):
 //
-//	err := bao.LoadEnv(context.Background(), map[string]string{
-//		"DB_PASSWORD": "secret/myservice/db#password",
-//	})
-//	if err != nil {
+//	type Config struct {
+//		DBHost     string `required:"true"`
+//		DBPassword string `required:"true" secret:"secret/myservice/db#password"`
+//	}
+//	var cf Config
+//	if err := bao.ProcessEnv(&cf); err != nil {
 //		panic(err)
 //	}
+//
+// or without a struct, with LoadEnv.
 //
 // Everything has a Subiz default, so a pod normally needs no settings: it
 // only has to run with a ServiceAccount that has a matching OpenBao role.
@@ -46,6 +50,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openbao/openbao/api/auth/kubernetes/v2"
@@ -141,12 +146,29 @@ func Login(ctx context.Context) (*api.Client, string, error) {
 // environment. To use OpenBao locally: bao login, then
 // export BAO_TOKEN=$(bao print token).
 func LoadEnv(ctx context.Context, refs map[string]string) error {
-	if len(refs) == 0 {
-		return nil
-	}
 	parsed, err := parseRefs(refs)
 	if err != nil {
 		return err
+	}
+	wants := make(map[string]want, len(parsed))
+	for env, r := range parsed {
+		wants[env] = want{ref: r}
+	}
+	return loadEnv(ctx, wants)
+}
+
+// want is one environment variable to load from OpenBao.
+type want struct {
+	ref
+	// optional: when the secret or the key does not exist, the variable
+	// is left as it is instead of failing.
+	optional bool
+}
+
+// loadEnv is LoadEnv for parsed references, see want.
+func loadEnv(ctx context.Context, wants map[string]want) error {
+	if len(wants) == 0 {
+		return nil
 	}
 	if !enabled() {
 		log.Print("bao: no ServiceAccount token and no BAO_TOKEN; not loading secrets from OpenBao")
@@ -156,7 +178,7 @@ func LoadEnv(ctx context.Context, refs map[string]string) error {
 	if err != nil {
 		return err
 	}
-	values, loaded, err := readValues(ctx, client, parsed)
+	values, loaded, err := readValues(ctx, client, wants)
 	if err != nil {
 		return err
 	}
@@ -164,11 +186,41 @@ func LoadEnv(ctx context.Context, refs map[string]string) error {
 		if err := os.Setenv(env, v); err != nil {
 			return fmt.Errorf("bao: set %s: %w", env, err)
 		}
+		markSecretEnv(env)
 	}
 	for _, l := range loaded {
-		log.Printf("bao: %s loaded %s from %s (version %d)", who, strings.Join(l.envs, ", "), l.id, l.version)
+		if len(l.envs) > 0 {
+			log.Printf("bao: %s loaded %s from %s (version %d)", who, strings.Join(l.envs, ", "), l.id, l.version)
+		}
+		if len(l.missing) > 0 {
+			log.Printf("bao: %s found no value in %s for the optional %s", who, l.id, strings.Join(l.missing, ", "))
+		}
 	}
 	return nil
+}
+
+// secretEnvs holds the names of the environment variables that hold a
+// secret: those LoadEnv has set and those a `secret` field reads. An error
+// never quotes the value of such a variable, whichever field reads it.
+var secretEnvs = struct {
+	sync.Mutex
+	names map[string]bool
+}{names: map[string]bool{}}
+
+func markSecretEnv(names ...string) {
+	secretEnvs.Lock()
+	defer secretEnvs.Unlock()
+	for _, name := range names {
+		if name != "" {
+			secretEnvs.names[name] = true
+		}
+	}
+}
+
+func isSecretEnv(name string) bool {
+	secretEnvs.Lock()
+	defer secretEnvs.Unlock()
+	return secretEnvs.names[name]
 }
 
 // enabled reports whether to use OpenBao: with BAO_TOKEN set, or when the
@@ -240,48 +292,62 @@ func parseRef(r string) (ref, error) {
 	return ref{mount: mount, path: path, key: key}, nil
 }
 
-// loaded describes one secret that was read, for the log line.
+// loaded describes one secret that was read, for the log lines.
 type loaded struct {
 	id      string
 	version int
-	envs    []string
+	envs    []string // variables that got a value
+	missing []string // optional variables the secret has no value for
 }
 
-func readValues(ctx context.Context, client *api.Client, refs map[string]ref) (map[string]string, []loaded, error) {
+func readValues(ctx context.Context, client *api.Client, wants map[string]want) (map[string]string, []loaded, error) {
 	// read in a stable order so logs and errors are the same on every start
-	envs := make([]string, 0, len(refs))
-	for env := range refs {
+	envs := make([]string, 0, len(wants))
+	for env := range wants {
 		envs = append(envs, env)
 	}
 	sort.Strings(envs)
 
 	cache := map[string]*loaded{}
 	data := map[string]map[string]any{}
+	notFound := map[string]error{}
 	var order []*loaded
-	values := make(map[string]string, len(refs))
+	values := make(map[string]string, len(wants))
 	for _, env := range envs {
-		r := refs[env]
-		id := r.mount + "/" + r.path
+		w := wants[env]
+		id := w.mount + "/" + w.path
 		l, ok := cache[id]
 		if !ok {
-			s, err := client.KVv2(r.mount).Get(ctx, r.path)
-			if err != nil {
-				return nil, nil, fmt.Errorf("bao: read %s: %w", id, err)
-			}
 			l = &loaded{id: id}
-			if s.VersionMetadata != nil {
-				l.version = s.VersionMetadata.Version
+			s, err := client.KVv2(w.mount).Get(ctx, w.path)
+			switch {
+			case errors.Is(err, api.ErrSecretNotFound):
+				// only an error for a variable that is not optional
+				notFound[id] = err
+			case err != nil:
+				return nil, nil, fmt.Errorf("bao: read %s: %w", id, err)
+			default:
+				if s.VersionMetadata != nil {
+					l.version = s.VersionMetadata.Version
+				}
+				data[id] = s.Data
 			}
 			cache[id] = l
-			data[id] = s.Data
 			order = append(order, l)
 		}
-		v, err := toString(data[id][r.key])
+		v, err := toString(data[id][w.key])
 		if err != nil {
-			return nil, nil, fmt.Errorf("bao: %s#%s: %w", id, r.key, err)
+			return nil, nil, fmt.Errorf("bao: %s#%s (needed by %s): %w", id, w.key, env, err)
 		}
 		if v == "" {
-			return nil, nil, fmt.Errorf("bao: %s has no value for key %q (needed by %s)", id, r.key, env)
+			if w.optional {
+				l.missing = append(l.missing, env)
+				continue
+			}
+			if err := notFound[id]; err != nil {
+				return nil, nil, fmt.Errorf("bao: read %s (needed by %s): %w", id, env, err)
+			}
+			return nil, nil, fmt.Errorf("bao: %s has no value for key %q (needed by %s)", id, w.key, env)
 		}
 		values[env] = v
 		l.envs = append(l.envs, env)
@@ -293,7 +359,8 @@ func readValues(ctx context.Context, client *api.Client, refs map[string]ref) (m
 	return values, out, nil
 }
 
-// toString returns strings as they are and other JSON values encoded.
+// toString returns strings as they are and other JSON values encoded: a
+// number as "25", a list as ["a","b"], which a slice field reads.
 func toString(v any) (string, error) {
 	switch t := v.(type) {
 	case nil:

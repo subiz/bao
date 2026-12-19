@@ -157,9 +157,25 @@ func TestLoadEnvWrongRole(t *testing.T) {
 }
 
 func TestLoadEnvOutsideKubernetesDoesNothing(t *testing.T) {
-	t.Setenv("BAO_ADDR", "")
+	t.Setenv("BAO_TOKEN", "")
 	t.Setenv("BAO_K8S_TOKEN_PATH", filepath.Join(t.TempDir(), "missing"))
-	if err := LoadEnv(context.Background(), map[string]string{"X": "not a ref"}); err != nil {
+	if err := LoadEnv(context.Background(), map[string]string{"X": "secret/a#b"}); err != nil {
 		t.Fatalf("got %v, want nil outside Kubernetes", err)
+	}
+}
+
+func TestLoadEnvWithDeveloperToken(t *testing.T) {
+	srv := fakeBao(t, map[string]map[string]any{"shared/ses": {"ID": "id-2"}})
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", "s.test") // what bao print token gives a developer
+	t.Setenv("BAO_K8S_TOKEN_PATH", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("BAO_CACERT", "")
+	t.Setenv("OUT_ID", "")
+
+	if err := LoadEnv(context.Background(), map[string]string{"OUT_ID": "secret/shared/ses#ID"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("OUT_ID"); got != "id-2" {
+		t.Errorf("OUT_ID = %q, want id-2", got)
 	}
 }

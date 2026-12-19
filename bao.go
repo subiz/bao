@@ -26,9 +26,11 @@
 //	                     Default "kubernetes".
 //	BAO_K8S_TOKEN_PATH   ServiceAccount token file. Default DefaultTokenPath.
 //
-// Outside Kubernetes (no ServiceAccount token file and BAO_ADDR not set),
-// LoadEnv does nothing, so the service runs locally with its usual
-// environment.
+// Local runs: with BAO_TOKEN set (bao login, then
+// export BAO_TOKEN=$(bao print token)), LoadEnv reads the secrets with the
+// developer's own token, so their OpenBao policy decides what they get.
+// With neither BAO_TOKEN nor a ServiceAccount token, LoadEnv does nothing
+// and the service uses its own environment.
 package bao
 
 import (
@@ -42,6 +44,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -61,11 +64,10 @@ const (
 //go:embed ca.crt
 var CACert []byte
 
-// Login creates an OpenBao client and logs in with the pod's Kubernetes
-// ServiceAccount token. The returned client carries the OpenBao token and
-// can be used for further calls.
-func Login(ctx context.Context) (*api.Client, error) {
-	cfg := api.DefaultConfig() // reads BAO_ADDR, BAO_CACERT, ...
+// newClient creates an OpenBao client with the Subiz defaults. It carries
+// BAO_TOKEN if that variable is set.
+func newClient() (*api.Client, error) {
+	cfg := api.DefaultConfig() // reads BAO_ADDR, BAO_CACERT, BAO_TOKEN, ...
 	if cfg.Error != nil {
 		return nil, fmt.Errorf("bao: config: %w", cfg.Error)
 	}
@@ -82,16 +84,30 @@ func Login(ctx context.Context) (*api.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bao: new client: %w", err)
 	}
+	return client, nil
+}
 
-	tokenPath := tokenPath()
-	jwt, err := os.ReadFile(tokenPath)
+// Login returns an OpenBao client that is logged in, and who it is logged
+// in as. With BAO_TOKEN set (a developer's own token, for local runs) it
+// uses that token. Otherwise it logs in with the pod's Kubernetes
+// ServiceAccount token. The client can be used for further calls.
+func Login(ctx context.Context) (*api.Client, string, error) {
+	client, err := newClient()
 	if err != nil {
-		return nil, fmt.Errorf("bao: read ServiceAccount token: %w", err)
+		return nil, "", err
+	}
+	if os.Getenv("BAO_TOKEN") != "" {
+		return client, "BAO_TOKEN", nil
+	}
+
+	jwt, err := os.ReadFile(tokenPath())
+	if err != nil {
+		return nil, "", fmt.Errorf("bao: read ServiceAccount token: %w", err)
 	}
 	role := os.Getenv("BAO_ROLE")
 	if role == "" {
 		if role, err = serviceAccountName(string(jwt)); err != nil {
-			return nil, fmt.Errorf("bao: BAO_ROLE is empty and %w", err)
+			return nil, "", fmt.Errorf("bao: BAO_ROLE is empty and %w", err)
 		}
 	}
 
@@ -101,17 +117,16 @@ func Login(ctx context.Context) (*api.Client, error) {
 	}
 	auth, err := kubernetes.NewKubernetesAuth(role, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("bao: kubernetes auth: %w", err)
+		return nil, "", fmt.Errorf("bao: kubernetes auth: %w", err)
 	}
-
 	secret, err := client.Auth().Login(ctx, auth)
 	if err != nil {
-		return nil, fmt.Errorf("bao: login as role %q: %w", role, err)
+		return nil, "", fmt.Errorf("bao: login as role %q: %w", role, err)
 	}
 	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
-		return nil, errors.New("bao: login returned no token")
+		return nil, "", errors.New("bao: login returned no token")
 	}
-	return client, nil
+	return client, "role " + role, nil
 }
 
 // LoadEnv logs in to OpenBao and sets environment variables from KV v2
@@ -119,23 +134,29 @@ func Login(ctx context.Context) (*api.Client, error) {
 // form "mount/path#key", e.g. "secret/myservice/db#password". Each secret
 // path is read once even if several keys come from it. Variables are set
 // only after every value was found, so a failure leaves the environment
-// unchanged.
+// unchanged. One log line per secret says what was loaded, never a value.
 //
-// Outside Kubernetes (no ServiceAccount token file and BAO_ADDR not set),
-// LoadEnv does nothing and returns nil.
+// It does nothing (and returns nil) when there is neither a Kubernetes
+// ServiceAccount token nor BAO_TOKEN: a local run then uses its own
+// environment. To use OpenBao locally: bao login, then
+// export BAO_TOKEN=$(bao print token).
 func LoadEnv(ctx context.Context, refs map[string]string) error {
-	if len(refs) == 0 || !enabled() {
+	if len(refs) == 0 {
 		return nil
 	}
 	parsed, err := parseRefs(refs)
 	if err != nil {
 		return err
 	}
-	client, err := Login(ctx)
+	if !enabled() {
+		log.Print("bao: no ServiceAccount token and no BAO_TOKEN; not loading secrets from OpenBao")
+		return nil
+	}
+	client, who, err := Login(ctx)
 	if err != nil {
 		return err
 	}
-	values, err := readValues(ctx, client, parsed)
+	values, loaded, err := readValues(ctx, client, parsed)
 	if err != nil {
 		return err
 	}
@@ -144,13 +165,16 @@ func LoadEnv(ctx context.Context, refs map[string]string) error {
 			return fmt.Errorf("bao: set %s: %w", env, err)
 		}
 	}
+	for _, l := range loaded {
+		log.Printf("bao: %s loaded %s from %s (version %d)", who, strings.Join(l.envs, ", "), l.id, l.version)
+	}
 	return nil
 }
 
-// enabled reports whether to use OpenBao: when BAO_ADDR is set, or when the
+// enabled reports whether to use OpenBao: with BAO_TOKEN set, or when the
 // process runs in Kubernetes with a ServiceAccount token.
 func enabled() bool {
-	if os.Getenv("BAO_ADDR") != "" {
+	if os.Getenv("BAO_TOKEN") != "" {
 		return true
 	}
 	_, err := os.Stat(tokenPath())
@@ -216,30 +240,57 @@ func parseRef(r string) (ref, error) {
 	return ref{mount: mount, path: path, key: key}, nil
 }
 
-func readValues(ctx context.Context, client *api.Client, refs map[string]ref) (map[string]string, error) {
-	cache := map[string]map[string]any{}
+// loaded describes one secret that was read, for the log line.
+type loaded struct {
+	id      string
+	version int
+	envs    []string
+}
+
+func readValues(ctx context.Context, client *api.Client, refs map[string]ref) (map[string]string, []loaded, error) {
+	// read in a stable order so logs and errors are the same on every start
+	envs := make([]string, 0, len(refs))
+	for env := range refs {
+		envs = append(envs, env)
+	}
+	sort.Strings(envs)
+
+	cache := map[string]*loaded{}
+	data := map[string]map[string]any{}
+	var order []*loaded
 	values := make(map[string]string, len(refs))
-	for env, r := range refs {
+	for _, env := range envs {
+		r := refs[env]
 		id := r.mount + "/" + r.path
-		data, ok := cache[id]
+		l, ok := cache[id]
 		if !ok {
 			s, err := client.KVv2(r.mount).Get(ctx, r.path)
 			if err != nil {
-				return nil, fmt.Errorf("bao: read %s: %w", id, err)
+				return nil, nil, fmt.Errorf("bao: read %s: %w", id, err)
 			}
-			data = s.Data
-			cache[id] = data
+			l = &loaded{id: id}
+			if s.VersionMetadata != nil {
+				l.version = s.VersionMetadata.Version
+			}
+			cache[id] = l
+			data[id] = s.Data
+			order = append(order, l)
 		}
-		v, err := toString(data[r.key])
+		v, err := toString(data[id][r.key])
 		if err != nil {
-			return nil, fmt.Errorf("bao: %s#%s: %w", id, r.key, err)
+			return nil, nil, fmt.Errorf("bao: %s#%s: %w", id, r.key, err)
 		}
 		if v == "" {
-			return nil, fmt.Errorf("bao: %s has no value for key %q (needed by %s)", id, r.key, env)
+			return nil, nil, fmt.Errorf("bao: %s has no value for key %q (needed by %s)", id, r.key, env)
 		}
 		values[env] = v
+		l.envs = append(l.envs, env)
 	}
-	return values, nil
+	out := make([]loaded, len(order))
+	for i, l := range order {
+		out[i] = *l
+	}
+	return values, out, nil
 }
 
 // toString returns strings as they are and other JSON values encoded.

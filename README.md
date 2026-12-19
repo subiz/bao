@@ -30,9 +30,24 @@ func main() {
 A reference is `mount/path#key`: KV v2 mount, secret path, key inside the
 secret. Several keys from the same secret cost one read.
 
-Outside Kubernetes (no ServiceAccount token and `BAO_ADDR` not set),
-`LoadEnv` does nothing, so the service runs locally with its usual
-environment.
+At start it logs one line per secret, never a value:
+
+```
+bao: role email loaded SES_ACCESS_KEY, SES_KEY_ID from secret/shared/ses (version 1)
+```
+
+## Local runs
+
+Use your own OpenBao login. Your policy decides what you can read:
+
+```sh
+bao login -method=userpass username=<you>
+export BAO_TOKEN=$(bao print token)
+go run .
+```
+
+Without `BAO_TOKEN` and outside Kubernetes, `LoadEnv` does nothing and the
+service uses its own environment (for example a local `.env`).
 
 `bao.Login` returns a logged-in `*api.Client` for anything else.
 
@@ -43,7 +58,8 @@ All settings have Subiz defaults. A pod normally needs only
 
 | Variable | Default |
 |----------|---------|
-| `BAO_ADDR` | `https://10.148.15.195:8200` (Subiz VPC only) |
+| `BAO_ADDR` | `https://10.148.15.195:8200` (Subiz VPC, or Tailscale) |
+| `BAO_TOKEN` | empty: log in with the pod's ServiceAccount. Set: use this token (local runs). |
 | `BAO_CACERT` | the Subiz OpenBao CA embedded in this package (`ca.crt`, public) |
 | `BAO_ROLE` | the pod's ServiceAccount name |
 | `BAO_K8S_MOUNT` | `kubernetes` |

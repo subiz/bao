@@ -1,10 +1,11 @@
 # bao
 
 Load secrets from Subiz's [OpenBao](https://openbao.org) into environment
-variables when a Go service starts in Kubernetes.
+variables when a Go service starts in Kubernetes or on a Google Cloud VM.
 
 The service logs in with its Kubernetes ServiceAccount token (OpenBao
-Kubernetes auth), reads KV v2 secrets and sets them as environment
+Kubernetes auth), or with the identity of its Google Cloud VM (see "Google
+Cloud VMs"), reads KV v2 secrets and sets them as environment
 variables. The rest of the program (`os.Getenv`, envconfig, ...) does not
 change. Secrets stay in memory; nothing is written to disk.
 
@@ -121,7 +122,9 @@ All settings have Subiz defaults. A pod normally needs only
 | `BAO_ADDR` | `https://10.148.15.195:8200` (Subiz VPC, or Tailscale) |
 | `BAO_TOKEN` | empty: log in with the pod's ServiceAccount. Set: use this token (local runs). |
 | `BAO_CACERT` | the Subiz OpenBao CA embedded in this package (`ca.crt`, public) |
-| `BAO_ROLE` | the pod's ServiceAccount name |
+| `BAO_ROLE` | the pod's ServiceAccount name. On a Google Cloud VM it is required: the role of the GCE auth mount. |
+| `BAO_GCE_MOUNT` | `gce` |
+| `BAO_GCE_AUDIENCE` | `openbao` |
 | `BAO_K8S_MOUNT` | `kubernetes` |
 | `BAO_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` |
 
@@ -151,6 +154,56 @@ metadata:
 spec:
   serviceAccountName: myservice
 ```
+
+## Google Cloud VMs
+
+A service in Docker Compose on a Google Cloud VM has no ServiceAccount token.
+It logs in with the identity of the VM: the VM's metadata server signs a
+short-lived token that names the VM's service account, and OpenBao checks it
+against Google's public keys. No token or password is put on the VM, in the
+image or in Cloud Build.
+
+It is used when there is no Kubernetes ServiceAccount token and `BAO_ROLE`
+is set. Order: `BAO_TOKEN`, then a Kubernetes ServiceAccount token, then GCE.
+
+In OpenBao (once for all VMs, then one policy and role per service):
+
+```sh
+bao auth enable -path=gce jwt
+bao write auth/gce/config \
+  jwks_url="https://www.googleapis.com/oauth2/v3/certs" \
+  bound_issuer="https://accounts.google.com"
+
+bao policy write myservice - <<'EOF'
+path "secret/data/myservice/*" { capabilities = ["read"] }
+EOF
+
+bao write auth/gce/role/myservice - <<'EOF'
+{
+  "role_type": "jwt",
+  "user_claim": "sub",
+  "bound_audiences": ["openbao"],
+  "bound_claims": {"email": "<service account of the VM>"},
+  "token_policies": ["myservice"],
+  "token_ttl": "15m",
+  "token_max_ttl": "1h",
+  "token_bound_cidrs": ["<internal IP of the VM>/32"]
+}
+EOF
+```
+
+In `docker-compose.yaml`, the only setting the service needs:
+
+```yaml
+environment:
+  BAO_ROLE: myservice
+```
+
+Every container on the VM can ask the metadata server for the same token,
+so the identity is the VM's, not the container's. Keep the role's policy as
+small as the service needs, bind the role to the VM's internal IP with
+`token_bound_cidrs`, and block other containers from `169.254.169.254` if
+the VM runs services that should not read these secrets.
 
 ## Updating the CA
 

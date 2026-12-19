@@ -30,6 +30,15 @@
 //	                     Default "kubernetes".
 //	BAO_K8S_TOKEN_PATH   ServiceAccount token file. Default DefaultTokenPath.
 //
+// A Google Cloud VM (for example a Docker Compose host, no Kubernetes) logs
+// in with the identity of the VM itself: it asks the metadata server for a
+// signed identity token and sends it to OpenBao. Nothing is delivered to the
+// VM. It is used when there is no ServiceAccount token and BAO_ROLE is set:
+//
+//	BAO_ROLE             role of the GCE auth mount (required for a VM).
+//	BAO_GCE_MOUNT        mount path of the GCE auth method. Default "gce".
+//	BAO_GCE_AUDIENCE     audience of the identity token. Default "openbao".
+//
 // Local runs: with BAO_TOKEN set (bao login, then
 // export BAO_TOKEN=$(bao print token)), LoadEnv reads the secrets with the
 // developer's own token, so their OpenBao policy decides what they get.
@@ -46,7 +55,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -62,7 +75,17 @@ const (
 	DefaultAddr = "https://10.148.15.195:8200"
 	// DefaultTokenPath is where Kubernetes mounts the ServiceAccount token.
 	DefaultTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	// DefaultGCEMount is the mount path of the auth method that accepts the
+	// identity of a Google Cloud VM.
+	DefaultGCEMount = "gce"
+	// DefaultGCEAudience is the audience of the identity token a VM asks for.
+	DefaultGCEAudience = "openbao"
 )
+
+// gceIdentityURL is where a Google Cloud VM gets a signed identity token (a
+// JWT) that says which service account and VM it is. A variable so that
+// tests can point somewhere else.
+var gceIdentityURL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
 
 // CACert is the Subiz OpenBao CA certificate (public, not a secret).
 //
@@ -94,8 +117,9 @@ func newClient() (*api.Client, error) {
 
 // Login returns an OpenBao client that is logged in, and who it is logged
 // in as. With BAO_TOKEN set (a developer's own token, for local runs) it
-// uses that token. Otherwise it logs in with the pod's Kubernetes
-// ServiceAccount token. The client can be used for further calls.
+// uses that token. With a Kubernetes ServiceAccount token it logs in as the
+// pod. Otherwise, when BAO_ROLE is set, it logs in as the Google Cloud VM it
+// runs on (see gceLogin). The client can be used for further calls.
 func Login(ctx context.Context) (*api.Client, string, error) {
 	client, err := newClient()
 	if err != nil {
@@ -107,6 +131,9 @@ func Login(ctx context.Context) (*api.Client, string, error) {
 
 	jwt, err := os.ReadFile(tokenPath())
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && gceRole() != "" {
+			return gceLogin(ctx, client)
+		}
 		return nil, "", fmt.Errorf("bao: read ServiceAccount token: %w", err)
 	}
 	role := os.Getenv("BAO_ROLE")
@@ -134,6 +161,83 @@ func Login(ctx context.Context) (*api.Client, string, error) {
 	return client, "role " + role, nil
 }
 
+// gceRole is the role to log in as from a Google Cloud VM, empty if BAO_ROLE
+// is not set.
+func gceRole() string { return strings.TrimSpace(os.Getenv("BAO_ROLE")) }
+
+// gceAuth logs in with the identity token of the VM. It implements
+// api.AuthMethod.
+type gceAuth struct {
+	mount, role string
+}
+
+func (a gceAuth) Login(ctx context.Context, client *api.Client) (*api.Secret, error) {
+	jwt, err := gceIdentityToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return client.Logical().WriteWithContext(ctx, "auth/"+a.mount+"/login", map[string]any{
+		"role": a.role,
+		"jwt":  jwt,
+	})
+}
+
+// gceLogin logs in with the identity of the Google Cloud VM. The metadata
+// server of the VM signs a short-lived token that names the VM's service
+// account; OpenBao checks the signature with Google's public keys and the
+// role decides who may log in. No secret is put on the VM.
+func gceLogin(ctx context.Context, client *api.Client) (*api.Client, string, error) {
+	role := gceRole()
+	mount := strings.Trim(os.Getenv("BAO_GCE_MOUNT"), "/")
+	if mount == "" {
+		mount = DefaultGCEMount
+	}
+	secret, err := client.Auth().Login(ctx, gceAuth{mount: mount, role: role})
+	if err != nil {
+		return nil, "", fmt.Errorf("bao: login as role %q: %w", role, err)
+	}
+	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
+		return nil, "", errors.New("bao: login returned no token")
+	}
+	return client, "role " + role + " (GCE)", nil
+}
+
+// gceIdentityToken asks the metadata server of the VM for an identity token
+// for OpenBao. The token never appears in an error.
+func gceIdentityToken(ctx context.Context) (string, error) {
+	audience := os.Getenv("BAO_GCE_AUDIENCE")
+	if audience == "" {
+		audience = DefaultGCEAudience
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	q := url.Values{"audience": {audience}, "format": {"full"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gceIdentityURL+"?"+q.Encode(), nil)
+	if err != nil {
+		return "", fmt.Errorf("bao: GCE metadata request: %w", err)
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+	// no proxy: the metadata server is only reachable from the VM itself
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("bao: GCE metadata server (is BAO_ROLE set on a machine that is not a Google Cloud VM?): %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if err != nil {
+		return "", fmt.Errorf("bao: read GCE identity token: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("bao: GCE metadata server answered %s", resp.Status)
+	}
+	jwt := strings.TrimSpace(string(body))
+	if strings.Count(jwt, ".") != 2 {
+		return "", errors.New("bao: GCE metadata server did not return a JWT")
+	}
+	return jwt, nil
+}
+
 // LoadEnv logs in to OpenBao and sets environment variables from KV v2
 // secrets. refs maps an environment variable name to a reference of the
 // form "mount/path#key", e.g. "secret/myservice/db#password". Each secret
@@ -141,8 +245,8 @@ func Login(ctx context.Context) (*api.Client, string, error) {
 // only after every value was found, so a failure leaves the environment
 // unchanged. One log line per secret says what was loaded, never a value.
 //
-// It does nothing (and returns nil) when there is neither a Kubernetes
-// ServiceAccount token nor BAO_TOKEN: a local run then uses its own
+// It does nothing (and returns nil) when there is no Kubernetes
+// ServiceAccount token, no BAO_TOKEN and no BAO_ROLE: a local run then uses its own
 // environment. To use OpenBao locally: bao login, then
 // export BAO_TOKEN=$(bao print token).
 func LoadEnv(ctx context.Context, refs map[string]string) error {
@@ -171,7 +275,7 @@ func loadEnv(ctx context.Context, wants map[string]want) error {
 		return nil
 	}
 	if !enabled() {
-		log.Print("bao: no ServiceAccount token and no BAO_TOKEN; not loading secrets from OpenBao")
+		log.Print("bao: no ServiceAccount token, no BAO_TOKEN and no BAO_ROLE; not loading secrets from OpenBao")
 		return nil
 	}
 	client, who, err := Login(ctx)
@@ -223,14 +327,17 @@ func isSecretEnv(name string) bool {
 	return secretEnvs.names[name]
 }
 
-// enabled reports whether to use OpenBao: with BAO_TOKEN set, or when the
-// process runs in Kubernetes with a ServiceAccount token.
+// enabled reports whether to use OpenBao: with BAO_TOKEN set, when the
+// process runs in Kubernetes with a ServiceAccount token, or when BAO_ROLE
+// asks for a login as a Google Cloud VM.
 func enabled() bool {
 	if os.Getenv("BAO_TOKEN") != "" {
 		return true
 	}
-	_, err := os.Stat(tokenPath())
-	return err == nil
+	if _, err := os.Stat(tokenPath()); err == nil {
+		return true
+	}
+	return gceRole() != ""
 }
 
 func tokenPath() string {

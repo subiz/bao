@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -58,7 +59,10 @@ func TestEmbeddedCA(t *testing.T) {
 	}
 }
 
-// fakeBao serves the two calls LoadEnv makes: Kubernetes login and a KV v2 read.
+// testGCEJWT is a fake identity token of a Google Cloud VM.
+const testGCEJWT = "gce.vm.token"
+
+// fakeBao serves the calls LoadEnv makes: Kubernetes or GCE login and a KV v2 read.
 func fakeBao(t *testing.T, kv map[string]map[string]any) *httptest.Server {
 	t.Helper()
 	const token = "s.test"
@@ -67,6 +71,15 @@ func fakeBao(t *testing.T, kv map[string]map[string]any) *httptest.Server {
 		var body map[string]string
 		json.NewDecoder(r.Body).Decode(&body)
 		if body["role"] != "app" || body["jwt"] != testJWT {
+			http.Error(w, `{"errors":["permission denied"]}`, http.StatusForbidden)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": token}})
+	})
+	mux.HandleFunc("/v1/auth/gce/login", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body)
+		if body["role"] != "vm" || body["jwt"] != testGCEJWT {
 			http.Error(w, `{"errors":["permission denied"]}`, http.StatusForbidden)
 			return
 		}
@@ -158,6 +171,7 @@ func TestLoadEnvWrongRole(t *testing.T) {
 
 func TestLoadEnvOutsideKubernetesDoesNothing(t *testing.T) {
 	t.Setenv("BAO_TOKEN", "")
+	t.Setenv("BAO_ROLE", "")
 	t.Setenv("BAO_K8S_TOKEN_PATH", filepath.Join(t.TempDir(), "missing"))
 	if err := LoadEnv(context.Background(), map[string]string{"X": "secret/a#b"}); err != nil {
 		t.Fatalf("got %v, want nil outside Kubernetes", err)
@@ -177,5 +191,104 @@ func TestLoadEnvWithDeveloperToken(t *testing.T) {
 	}
 	if got := os.Getenv("OUT_ID"); got != "id-2" {
 		t.Errorf("OUT_ID = %q, want id-2", got)
+	}
+}
+
+// fakeMetadata is the metadata server of a Google Cloud VM. Each query it
+// is asked arrives on the returned channel.
+func fakeMetadata(t *testing.T, status int, jwt string) <-chan string {
+	t.Helper()
+	asked := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Metadata-Flavor") != "Google" {
+			http.Error(w, "missing Metadata-Flavor", http.StatusForbidden)
+			return
+		}
+		asked <- r.URL.RawQuery
+		w.WriteHeader(status)
+		w.Write([]byte(jwt + "\n"))
+	}))
+	t.Cleanup(srv.Close)
+	old := gceIdentityURL
+	gceIdentityURL = srv.URL
+	t.Cleanup(func() { gceIdentityURL = old })
+	return asked
+}
+
+// setupGCE points the package at a fake OpenBao, with no Kubernetes
+// ServiceAccount token and the role of a Google Cloud VM.
+func setupGCE(t *testing.T, addr, role string) {
+	t.Helper()
+	t.Setenv("BAO_ADDR", addr)
+	t.Setenv("BAO_ROLE", role)
+	t.Setenv("BAO_TOKEN", "")
+	t.Setenv("BAO_CACERT", "")
+	t.Setenv("BAO_GCE_MOUNT", "")
+	t.Setenv("BAO_GCE_AUDIENCE", "")
+	t.Setenv("BAO_K8S_TOKEN_PATH", filepath.Join(t.TempDir(), "missing"))
+}
+
+func TestLoadEnvGCE(t *testing.T) {
+	srv := fakeBao(t, map[string]map[string]any{"logserver/config": {"MCP_KEY": "k-1"}})
+	asked := fakeMetadata(t, http.StatusOK, testGCEJWT)
+	setupGCE(t, srv.URL, "vm")
+	t.Setenv("OUT_MCP", "")
+
+	if err := LoadEnv(context.Background(), map[string]string{"OUT_MCP": "secret/logserver/config#MCP_KEY"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("OUT_MCP"); got != "k-1" {
+		t.Errorf("OUT_MCP = %q, want k-1", got)
+	}
+	select {
+	case q := <-asked:
+		if q != "audience=openbao&format=full" {
+			t.Errorf("the metadata server was asked %q", q)
+		}
+	default:
+		t.Error("the metadata server was not asked")
+	}
+}
+
+func TestLoadEnvGCEMetadataFails(t *testing.T) {
+	srv := fakeBao(t, map[string]map[string]any{})
+	fakeMetadata(t, http.StatusInternalServerError, "secret-looking-body.a.b")
+	setupGCE(t, srv.URL, "vm")
+
+	err := LoadEnv(context.Background(), map[string]string{"X": "secret/a#b"})
+	if err == nil {
+		t.Fatal("expected an error when the metadata server fails")
+	}
+	if strings.Contains(err.Error(), "secret-looking-body") {
+		t.Errorf("the error shows the response body: %v", err)
+	}
+}
+
+func TestLoadEnvGCEWrongRole(t *testing.T) {
+	srv := fakeBao(t, map[string]map[string]any{})
+	fakeMetadata(t, http.StatusOK, testGCEJWT)
+	setupGCE(t, srv.URL, "other")
+	if err := LoadEnv(context.Background(), map[string]string{"X": "secret/a#b"}); err == nil {
+		t.Fatal("expected login to fail")
+	}
+}
+
+func TestKubernetesTokenWinsOverGCE(t *testing.T) {
+	srv := fakeBao(t, map[string]map[string]any{"shared/ses": {"ID": "id-3"}})
+	asked := fakeMetadata(t, http.StatusInternalServerError, "") // must not be used
+	setup(t, srv.URL)
+	t.Setenv("BAO_ROLE", "app") // set, as on a Kubernetes pod with an explicit role
+	t.Setenv("OUT_ID", "")
+
+	if err := LoadEnv(context.Background(), map[string]string{"OUT_ID": "secret/shared/ses#ID"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("OUT_ID"); got != "id-3" {
+		t.Errorf("OUT_ID = %q, want id-3", got)
+	}
+	select {
+	case <-asked:
+		t.Error("the metadata server was used although a ServiceAccount token exists")
+	default:
 	}
 }
